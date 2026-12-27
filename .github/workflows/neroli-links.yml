@@ -1,0 +1,273 @@
+# Neroli Links. Changes to JMillz269/Neroli. GPL-3.0-or-later.
+name: Neroli Links
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      BUILD_DIR: build/ios
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: JMillz269/Neroli
+          ref: a34357469a1ebdca4a60588459c4831219488512
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Apply changes to the original source
+        shell: bash
+        run: |
+          git apply --ignore-space-change - <<'NEROLI_PATCH'
+          --- a/src/citra_ios/App/AzaharApp.swift
+          +++ b/src/citra_ios/App/AzaharApp.swift
+          @@ -33,6 +33,7 @@
+               var body: some Scene {
+                   WindowGroup {
+                       ContentView()
+          +                .modifier(NeroliLinkHandler())
+                           // Follows the system, or is always light or dark (Settings > App Colors).
+                           .preferredColorScheme(settings.appearance == 1 ? .light
+                                                 : (settings.appearance == 2 ? .dark : nil))
+          @@ -44,9 +45,119 @@
+                           .environmentObject(controllerMapping)
+                           .environmentObject(compressor)
+                           .environmentObject(bundleMaker)
+          -                .onOpenURL { url in
+          -                    library.importFiles([url])
+          -                }
+                   }
+               }
+           }
+          +
+          +// Neroli Links, GPL-3.0-or-later. Only select existing games from the library.
+          +// BEGIN ROUTES
+          +enum NeroliRoute {
+          +    private static func key(_ value: String) -> String {
+          +        value.lowercased().filter { $0.isLetter || $0.isNumber }
+          +    }
+          +
+          +    static func link(for game: Game) -> String {
+          +        var components = URLComponents()
+          +        components.scheme = "neroli"
+          +        components.host = "play"
+          +        components.path = "/game"
+          +        components.queryItems = [
+          +            URLQueryItem(name: "file", value: game.url.lastPathComponent),
+          +            URLQueryItem(name: "id", value: String(game.programID, radix: 16))
+          +        ]
+          +        return components.string ?? ""
+          +    }
+          +
+          +    static func matches(_ url: URL, games: [Game]) -> [Game]? {
+          +        guard let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+          +              c.scheme?.lowercased() == "neroli", c.host?.lowercased() == "play",
+          +              c.user == nil, c.password == nil, c.port == nil, c.fragment == nil else { return nil }
+          +        if c.path == "/game" {
+          +            guard let items = c.queryItems, items.count == 2,
+          +                  let file = items.first(where: { $0.name == "file" })?.value,
+          +                  !file.isEmpty, !file.contains("/"),
+          +                  let id = items.first(where: { $0.name == "id" })?.value,
+          +                  let number = UInt64(id, radix: 16) else { return nil }
+          +            return games.filter { $0.url.lastPathComponent == file && $0.programID == number }
+          +        }
+          +        guard c.query == nil else { return nil }
+          +        let aliases: Set<String>
+          +        switch c.path {
+          +        case "/bravely-default": aliases = ["bravelydefault"]
+          +        case "/offline-ragnarok": aliases = ["offlineragnarok", "ro3ds"]
+          +        default: return nil
+          +        }
+          +        return games.filter {
+          +            aliases.contains(key($0.title)) ||
+          +            aliases.contains(key($0.url.deletingPathExtension().lastPathComponent))
+          +        }
+          +    }
+          +}
+          +// END ROUTES
+          +
+          +private struct NeroliLinkRequest {
+          +    let id = UUID()
+          +    let url: URL
+          +}
+          +
+          +private struct NeroliLinkHandler: ViewModifier {
+          +    @EnvironmentObject private var library: GameLibrary
+          +    @EnvironmentObject private var session: EmulationSession
+          +    @EnvironmentObject private var settings: AppSettings
+          +    @Environment(\.scenePhase) private var phase
+          +    @State private var pending: NeroliLinkRequest?
+          +    @State private var issue: String?
+          +
+          +    func body(content: Content) -> some View {
+          +        content
+          +            .onOpenURL { url in
+          +                if url.isFileURL {
+          +                    pending = nil
+          +                    library.importFiles([url])
+          +                } else if url.scheme?.lowercased() == "neroli" {
+          +                    pending = NeroliLinkRequest(url: url)
+          +                }
+          +            }
+          +            .task(id: pending?.id) {
+          +                if let request = pending { await handle(request) }
+          +            }
+          +            .alert("Neroli Links", isPresented: Binding(
+          +                get: { issue != nil }, set: { if !$0 { issue = nil } }
+          +            )) {
+          +                Button("OK", role: .cancel) {}
+          +            } message: { Text(issue ?? "") }
+          +    }
+          +
+          +    @MainActor private func handle(_ request: NeroliLinkRequest) async {
+          +        defer { if pending?.id == request.id { pending = nil } }
+          +        guard !session.isActive, JITStatus.shared.waitingGame == nil else {
+          +            issue = "A game is running or starting. Stop it before opening another link."
+          +            return
+          +        }
+          +        guard NeroliRoute.matches(request.url, games: []) != nil else {
+          +            issue = "Invalid game link. Use Copy Game Link in Games."
+          +            return
+          +        }
+          +        // Let the normal ContentView JIT startup run, including the external debugger.
+          +        if settings.autoEnableJIT && !settings.builtInJIT && !AZEmulator.isJITAvailable {
+          +            try? await Task.sleep(nanoseconds: 1_000_000_000)
+          +        }
+          +        for _ in 0..<600 {
+          +            guard !Task.isCancelled, pending?.id == request.id else { return }
+          +            if phase == .active && !library.isScanning && !library.isImporting
+          +                && library.installName == nil {
+          +                if session.isActive || JITStatus.shared.waitingGame != nil { return }
+          +                guard let matches = NeroliRoute.matches(request.url, games: library.games),
+          +                      matches.count == 1, let game = matches.first else {
+          +                    issue = "No unique match. Import the game in Neroli Links, then hold its cover and choose Copy Game Link."
+          +                    return
+          +                }
+          +                if settings.builtInJIT { JITLauncher.requestIfNeeded(settings: settings) }
+          +                session.launch(game, settings: settings)
+          +                return
+          +            }
+          +            try? await Task.sleep(nanoseconds: 100_000_000)
+          +        }
+          +        if !Task.isCancelled { issue = "Library busy. Return to Games and try again." }
+          +    }
+          +}
+          --- a/src/citra_ios/App/Views/GamesListView.swift
+          +++ b/src/citra_ios/App/Views/GamesListView.swift
+          @@ -3,6 +3,7 @@
+           // Refer to the LICENSE.txt file included.
+           
+           import SwiftUI
+          +import UIKit
+           import UniformTypeIdentifiers
+           
+           /// The game library: a list or grid of the imported games.
+          @@ -243,6 +244,11 @@
+                       Label("Play", systemImage: "play.fill")
+                   }
+                   Button {
+          +            UIPasteboard.general.string = NeroliRoute.link(for: game)
+          +        } label: {
+          +            Label("Copy Game Link", systemImage: "link")
+          +        }
+          +        Button {
+                       stats.toggleFavorite(game)
+                   } label: {
+                       Label(stats.isFavorite(game) ? "Remove from Favorites" : "Add to Favorites",
+          --- a/src/citra_ios/Info.plist.in
+          +++ b/src/citra_ios/Info.plist.in
+          @@ -5,7 +5,16 @@
+               <key>CFBundleDevelopmentRegion</key>
+               <string>en</string>
+               <key>CFBundleDisplayName</key>
+          -    <string>Neroli</string>
+          +    <string>Neroli Links</string>
+          +    <key>CFBundleURLTypes</key>
+          +    <array>
+          +        <dict>
+          +            <key>CFBundleURLName</key>
+          +            <string>org.jmillz269.neroli.links.play</string>
+          +            <key>CFBundleURLSchemes</key>
+          +            <array><string>neroli</string></array>
+          +        </dict>
+          +    </array>
+               <key>CFBundleIconFiles</key>
+               <array>
+                   <string>AppIcon60x60</string>
+          --- a/src/citra_ios/CMakeLists.txt
+          +++ b/src/citra_ios/CMakeLists.txt
+          @@ -8,7 +8,7 @@
+           enable_language(Swift)
+           
+           set(AZAHAR_IOS_DEPLOYMENT_TARGET "16.0")
+          -set(AZAHAR_IOS_BUNDLE_ID "org.jmillz269.neroli" CACHE STRING "Bundle identifier of the iOS app")
+          +set(AZAHAR_IOS_BUNDLE_ID "org.jmillz269.neroli.links" CACHE STRING "Bundle identifier of the iOS app")
+           # The increased memory limit entitlement needs a paid developer account (or a sideloading tool
+           # that preserves it). Disable it to sign with a free account from Xcode.
+           option(AZAHAR_IOS_ENTITLEMENTS "Request the increased memory limit entitlements" ON)
+          NEROLI_PATCH
+          git diff --stat
+          plutil -lint src/citra_ios/Info.plist.in
+      - name: Select Xcode and test links
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          xcodebuild -version
+          cat > "$RUNNER_TEMP/routes.swift" <<'SWIFT'
+          import Foundation
+          struct Game {
+              let title: String
+              let url: URL
+              let programID: UInt64
+          }
+          SWIFT
+          sed -n '/^\/\/ BEGIN ROUTES/,/^\/\/ END ROUTES/p' src/citra_ios/App/AzaharApp.swift >> "$RUNNER_TEMP/routes.swift"
+          cat >> "$RUNNER_TEMP/routes.swift" <<'SWIFT'
+          let bd = Game(title:"BRAVELY DEFAULT", url:URL(fileURLWithPath:"/games/Bravely Default.3ds"),programID:1234)
+          let ro = Game(title:"Offline Ragnarok",url:URL(fileURLWithPath:"/games/ro3ds.3dsx"),programID:0)
+          let x = Game(title:"Other",url:URL(fileURLWithPath:"/games/A & B #1.3ds"),programID:99)
+          let all = [ro,bd,x]
+          func check(_ s:String, _ a:[Game] = all) -> [Game]? {
+              NeroliRoute.matches(URL(string:s)!,games:a)
+          }
+          precondition(check("neroli://play/bravely-default")?.first?.programID == 1234)
+          precondition(check("neroli://play/offline-ragnarok")?.first?.programID == 0)
+          precondition(check("neroli://play/offline-ragnarok",[bd])?.count == 0)
+          precondition(check("neroli://play/bravely-default",[bd,bd])?.count == 2)
+          precondition(check("neroli://play/unknown") == nil)
+          precondition(check("neroli://play/game?file=wrong&id=0")?.count == 0)
+          precondition(check("file:///tmp/test.3ds") == nil)
+          for game in all {
+              let hits = check(NeroliRoute.link(for:game))
+              precondition(hits?.count == 1 && hits?.first?.url == game.url)
+          }
+          print("Game link tests passed")
+          SWIFT
+          xcrun swift "$RUNNER_TEMP/routes.swift"
+      - name: Build optional JIT helper library
+        run: ./.ci/build-idevice.sh build/idevice-out || echo "::warning::Built-in JIT helper unavailable. External debugger support remains."
+      - name: Configure
+        run: ./.ci/ios.sh configure
+      - name: Build iOS
+        run: ./.ci/ios.sh build
+      - name: Package and verify IPA
+        run: |
+          ./.ci/ios.sh package
+          python3 - <<'PYTHON'
+          import plistlib,zipfile
+          with zipfile.ZipFile("artifacts/Neroli-unsigned.ipa") as z:
+              assert z.testzip() is None
+              p=plistlib.loads(z.read("Payload/Neroli.app/Info.plist"))
+              assert p["CFBundleIdentifier"]=="org.jmillz269.neroli.links"
+              assert "neroli" in p["CFBundleURLTypes"][0]["CFBundleURLSchemes"]
+              print(p["CFBundleDisplayName"], p["CFBundleIdentifier"])
+          PYTHON
+          mv artifacts/Neroli-unsigned.ipa artifacts/Neroli-Links-unsigned.ipa
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Neroli-Links
+          path: artifacts/Neroli-Links-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
