@@ -1,4 +1,4 @@
-# Neroli Links. Changes to JMillz269/Neroli. GPL-3.0-or-later.
+ # Neroli Links. Changes to JMillz269/Neroli. GPL-3.0-or-later.
 name: Neroli Links
 on:
   workflow_dispatch:
@@ -24,7 +24,15 @@ jobs:
           git apply --ignore-space-change - <<'NEROLI_PATCH'
           --- a/src/citra_ios/App/AzaharApp.swift
           +++ b/src/citra_ios/App/AzaharApp.swift
-          @@ -33,6 +33,7 @@
+          @@ -5,6 +5,7 @@
+           import AVFoundation
+           import AzaharCore
+           import SwiftUI
+          +import UIKit
+           
+           @main
+           struct AzaharApp: App {
+          @@ -33,6 +34,7 @@
                var body: some Scene {
                    WindowGroup {
                        ContentView()
@@ -32,7 +40,7 @@ jobs:
                            // Follows the system, or is always light or dark (Settings > App Colors).
                            .preferredColorScheme(settings.appearance == 1 ? .light
                                                  : (settings.appearance == 2 ? .dark : nil))
-          @@ -44,9 +45,119 @@
+          @@ -44,9 +46,144 @@
                            .environmentObject(controllerMapping)
                            .environmentObject(compressor)
                            .environmentObject(bundleMaker)
@@ -52,7 +60,7 @@ jobs:
           +
           +    static func link(for game: Game) -> String {
           +        var components = URLComponents()
-          +        components.scheme = "neroli"
+          +        components.scheme = "nerolilinks"
           +        components.host = "play"
           +        components.path = "/game"
           +        components.queryItems = [
@@ -64,7 +72,7 @@ jobs:
           +
           +    static func matches(_ url: URL, games: [Game]) -> [Game]? {
           +        guard let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
-          +              c.scheme?.lowercased() == "neroli", c.host?.lowercased() == "play",
+          +              ["neroli", "nerolilinks"].contains(c.scheme?.lowercased() ?? ""), c.host?.lowercased() == "play",
           +              c.user == nil, c.password == nil, c.port == nil, c.fragment == nil else { return nil }
           +        if c.path == "/game" {
           +            guard let items = c.queryItems, items.count == 2,
@@ -89,72 +97,109 @@ jobs:
           +}
           +// END ROUTES
           +
-          +private struct NeroliLinkRequest {
-          +    let id = UUID()
-          +    let url: URL
+          +// Retain a cold launch until the root view is ready.
+          +@MainActor
+          +final class GameLinkInbox: ObservableObject {
+          +    static let shared = GameLinkInbox()
+          +    @Published private(set) var pending: URL?
+          +    private var last: URL?
+          +    private var received = Date.distantPast
+          +
+          +    func accept(_ url: URL) {
+          +        guard ["neroli", "nerolilinks"].contains(url.scheme?.lowercased() ?? "") else { return }
+          +        if pending == url || (last == url && Date().timeIntervalSince(received) < 1) { return }
+          +        last = url
+          +        received = Date()
+          +        pending = url
+          +    }
+          +
+          +    func clear() { pending = nil }
           +}
           +
+          +@MainActor
           +private struct NeroliLinkHandler: ViewModifier {
           +    @EnvironmentObject private var library: GameLibrary
           +    @EnvironmentObject private var session: EmulationSession
           +    @EnvironmentObject private var settings: AppSettings
-          +    @Environment(\.scenePhase) private var phase
-          +    @State private var pending: NeroliLinkRequest?
+          +    @ObservedObject private var inbox = GameLinkInbox.shared
           +    @State private var issue: String?
           +
           +    func body(content: Content) -> some View {
           +        content
           +            .onOpenURL { url in
           +                if url.isFileURL {
-          +                    pending = nil
+          +                    inbox.clear()
           +                    library.importFiles([url])
-          +                } else if url.scheme?.lowercased() == "neroli" {
-          +                    pending = NeroliLinkRequest(url: url)
+          +                } else {
+          +                    inbox.accept(url)
           +                }
           +            }
-          +            .task(id: pending?.id) {
-          +                if let request = pending { await handle(request) }
+          +            .overlay(alignment: .bottom) {
+          +                if inbox.pending != nil {
+          +                    Text("Game link received • Waiting for Games…")
+          +                        .padding().background(.regularMaterial, in: Capsule())
+          +                        .allowsHitTesting(false)
+          +                }
           +            }
-          +            .alert("Neroli Links", isPresented: Binding(
+          +            .task(id: inbox.pending) {
+          +                if let url = inbox.pending { await handle(url) }
+          +            }
+          +            .alert("Neroli Links 2", isPresented: Binding(
           +                get: { issue != nil }, set: { if !$0 { issue = nil } }
           +            )) {
           +                Button("OK", role: .cancel) {}
           +            } message: { Text(issue ?? "") }
           +    }
           +
-          +    @MainActor private func handle(_ request: NeroliLinkRequest) async {
-          +        defer { if pending?.id == request.id { pending = nil } }
-          +        guard !session.isActive, JITStatus.shared.waitingGame == nil else {
-          +            issue = "A game is running or starting. Stop it before opening another link."
-          +            return
-          +        }
-          +        guard NeroliRoute.matches(request.url, games: []) != nil else {
-          +            issue = "Invalid game link. Use Copy Game Link in Games."
-          +            return
-          +        }
-          +        // Let the normal ContentView JIT startup run, including the external debugger.
-          +        if settings.autoEnableJIT && !settings.builtInJIT && !AZEmulator.isJITAvailable {
-          +            try? await Task.sleep(nanoseconds: 1_000_000_000)
-          +        }
-          +        for _ in 0..<600 {
-          +            guard !Task.isCancelled, pending?.id == request.id else { return }
-          +            if phase == .active && !library.isScanning && !library.isImporting
-          +                && library.installName == nil {
-          +                if session.isActive || JITStatus.shared.waitingGame != nil { return }
-          +                guard let matches = NeroliRoute.matches(request.url, games: library.games),
-          +                      matches.count == 1, let game = matches.first else {
-          +                    issue = "No unique match. Import the game in Neroli Links, then hold its cover and choose Copy Game Link."
+          +    private func handle(_ url: URL) async {
+          +        // Read UIKit live each time. A task can capture an inactive scenePhase.
+          +        var ticks = 0
+          +        while !Task.isCancelled && inbox.pending == url {
+          +            if UIApplication.shared.applicationState == .active {
+          +                if session.isActive || JITStatus.shared.waitingGame != nil {
+          +                    inbox.clear()
+          +                    issue = "Stop the current game before opening another link."
           +                    return
           +                }
-          +                if settings.builtInJIT { JITLauncher.requestIfNeeded(settings: settings) }
-          +                session.launch(game, settings: settings)
-          +                return
+          +                if ticks == 0 {
+          +                    JITLauncher.requestIfNeeded(settings: settings)
+          +                }
+          +                ticks += 1
+          +                if ticks >= 6 && !library.isScanning && !library.isImporting && library.installName == nil {
+          +                    inbox.clear()
+          +                    guard let games = NeroliRoute.matches(url, games: library.games) else {
+          +                        issue = "Invalid game link. Use Copy Game Link."
+          +                        return
+          +                    }
+          +                    guard games.count == 1, let game = games.first else {
+          +                        issue = "Found \(games.count) matches in \(library.games.count) games. Use Copy Game Link."
+          +                        return
+          +                    }
+          +                    session.launch(game, settings: settings)
+          +                    return
+          +                }
+          +                if ticks >= 600 {
+          +                    inbox.clear()
+          +                    issue = "Library busy. Wait for the scan or import to finish."
+          +                    return
+          +                }
           +            }
-          +            try? await Task.sleep(nanoseconds: 100_000_000)
+          +            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
           +        }
-          +        if !Task.isCancelled { issue = "Library busy. Return to Games and try again." }
           +    }
           +}
+          --- a/src/citra_ios/App/Core/ExternalDisplay.swift
+          +++ b/src/citra_ios/App/Core/ExternalDisplay.swift
+          @@ -76,6 +76,9 @@
+                       configuration.delegateClass = ExternalSceneDelegate.self
+                       return configuration
+                   }
+          +        for context in options.urlContexts {
+          +            GameLinkInbox.shared.accept(context.url)
+          +        }
+                   // No delegate class here: SwiftUI forwards the scene to the class a configuration
+                   // names, and the session's own configuration names SwiftUI's scene delegate, so
+                   // returning it made that delegate forward to itself until the stack overflowed.
           --- a/src/citra_ios/App/Views/GamesListView.swift
           +++ b/src/citra_ios/App/Views/GamesListView.swift
           @@ -3,6 +3,7 @@
@@ -191,7 +236,7 @@ jobs:
           +            <key>CFBundleURLName</key>
           +            <string>org.jmillz269.neroli.links.play</string>
           +            <key>CFBundleURLSchemes</key>
-          +            <array><string>neroli</string></array>
+          +            <array><string>neroli</string><string>nerolilinks</string></array>
           +        </dict>
           +    </array>
                <key>CFBundleIconFiles</key>
@@ -243,6 +288,8 @@ jobs:
               let hits = check(NeroliRoute.link(for:game))
               precondition(hits?.count == 1 && hits?.first?.url == game.url)
           }
+          precondition(check("nerolilinks://play/bravely-default")?.first?.programID == 1234)
+          precondition(check("nerolilinks://play/offline-ragnarok")?.first?.programID == 0)
           print("Game link tests passed")
           SWIFT
           xcrun swift "$RUNNER_TEMP/routes.swift"
@@ -262,6 +309,7 @@ jobs:
               p=plistlib.loads(z.read("Payload/Neroli.app/Info.plist"))
               assert p["CFBundleIdentifier"]=="org.jmillz269.neroli.links"
               assert "neroli" in p["CFBundleURLTypes"][0]["CFBundleURLSchemes"]
+              assert "nerolilinks" in p["CFBundleURLTypes"][0]["CFBundleURLSchemes"]
               print(p["CFBundleDisplayName"], p["CFBundleIdentifier"])
           PYTHON
           mv artifacts/Neroli-unsigned.ipa artifacts/Neroli-Links-unsigned.ipa
